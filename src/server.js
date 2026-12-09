@@ -47,20 +47,41 @@ async function readArticles(db, group, params, filters, threadKey) {
   const comparison = ascending ? '>' : '<';
   const order = ascending ? 'ASC' : 'DESC';
   const value = articleColumns[filters.sort].value;
+  const orderBy = filters.sort === 'number' ? `number ${order}` : `${value} ${order}, number ${order}`;
+  const values = [group.id, pageSize + 1];
+  const conditions = ['group_id = $1'];
+  let pivot = '';
+
+  if (cursor !== null) {
+    const cursorParam = `$${values.push(cursor.toString())}`;
+    if (filters.sort === 'number') {
+      // Use the full bigint range for a stale cursor. The filter excludes the cursor row itself.
+      const rangeStart = ascending ? "'-9223372036854775808'::bigint" : "'9223372036854775807'::bigint";
+      conditions.push(`number ${comparison}= coalesce((
+        SELECT number FROM usenet_articles WHERE group_id = $1 AND number = ${cursorParam}
+      ), ${rangeStart})`, `number <> ${cursorParam}`);
+    } else {
+      pivot = `WITH pivot AS (
+        SELECT ${value} AS sort_value, number FROM usenet_articles WHERE group_id = $1 AND number = ${cursorParam}
+      )`;
+      conditions.push(`(NOT EXISTS (SELECT 1 FROM pivot)
+        OR (${value}, number) ${comparison} (SELECT sort_value, number FROM pivot))`);
+    }
+  }
+  if (filters.search) {
+    const searchParam = `$${values.push(filters.search)}`;
+    conditions.push(`(strpos(lower(subject), lower(${searchParam})) > 0 OR strpos(lower(author), lower(${searchParam})) > 0)`);
+  }
+  if (threadKey !== null) conditions.push(`thread_key = $${values.push(threadKey)}`);
+
   const { rows } = await db.query(`
-    WITH pivot AS (
-      SELECT ${value} AS sort_value, number FROM usenet_articles WHERE group_id = $1 AND number = $2
-    )
+    ${pivot}
     SELECT number, subject, author, posted_at, message_id, thread_key
     FROM usenet_articles
-    WHERE group_id = $1
-      AND ($2::bigint IS NULL OR NOT EXISTS (SELECT 1 FROM pivot)
-        OR (${value}, number) ${comparison} (SELECT sort_value, number FROM pivot))
-      AND ($4::text = '' OR strpos(lower(subject), lower($4)) > 0 OR strpos(lower(author), lower($4)) > 0)
-      AND ($5::text IS NULL OR thread_key = $5)
-    ORDER BY ${value} ${order}, number ${order}
-    LIMIT $3
-  `, [group.id, cursor?.toString() ?? null, pageSize + 1, filters.search, threadKey]);
+    WHERE ${conditions.join('\n      AND ')}
+    ORDER BY ${orderBy}
+    LIMIT $2
+  `, values);
   return paginate(rows, Boolean(before), cursor);
 }
 
